@@ -16,7 +16,7 @@ The library binds C ABIs: native C libraries and C++ libraries that expose an un
 dotnet add package Novolis.CodeGen.Bindings
 ```
 
-**Prerequisites:** [.NET 10 SDK](https://dotnet.microsoft.com/download) (`net10.0`).
+**Prerequisites:** [.NET 11 SDK](https://dotnet.microsoft.com/download) (`net11.0`).
 
 ## Quick start
 

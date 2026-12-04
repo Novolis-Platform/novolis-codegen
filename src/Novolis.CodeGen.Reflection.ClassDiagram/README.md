@@ -14,7 +14,7 @@ Build Mermaid `classDiagram` text from reflected types in an assembly — type n
 dotnet add package Novolis.CodeGen.Reflection.ClassDiagram
 ```
 
-**Prerequisites:** [.NET 10 SDK](https://dotnet.microsoft.com/download) (`net10.0`), `Novolis.CodeGen.Reflection` (friendly/display name helpers).
+**Prerequisites:** [.NET 11 SDK](https://dotnet.microsoft.com/download) (`net11.0`), `Novolis.CodeGen.Reflection` (friendly/display name helpers).
 
 ## Quick start
 

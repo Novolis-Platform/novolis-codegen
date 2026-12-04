@@ -72,7 +72,7 @@ Reusable binding codegen library for Novolis: manifest fragments, Roslyn emit ho
 dotnet add package Novolis.CodeGen.Bindings
 ```
 
-**Prerequisites:** [.NET 10 SDK](https://dotnet.microsoft.com/download) (`net10.0`).
+**Prerequisites:** [.NET 11 SDK](https://dotnet.microsoft.com/download) (`net11.0`).
 
 ## API documentation
 

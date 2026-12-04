@@ -22,7 +22,7 @@ This package is schema-agnostic. It does **not** emit XSD/C# — pair it with `N
 dotnet add package Novolis.CodeGen.Pipeline
 ```
 
-**Prerequisites:** [.NET 10 SDK](https://dotnet.microsoft.com/download) (`net10.0`).
+**Prerequisites:** [.NET 11 SDK](https://dotnet.microsoft.com/download) (`net11.0`).
 
 ## Quick start
 

@@ -14,7 +14,7 @@ Roslyn hook host, default binding-job runner, emit writer, and structural compil
 dotnet add package Novolis.CodeGen.Bindings.Roslyn
 ```
 
-**Prerequisites:** [.NET 10 SDK](https://dotnet.microsoft.com/download) (`net10.0`).
+**Prerequisites:** [.NET 11 SDK](https://dotnet.microsoft.com/download) (`net11.0`).
 
 ## Quick start (no hooks)
 
