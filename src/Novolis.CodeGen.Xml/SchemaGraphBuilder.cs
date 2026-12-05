@@ -38,8 +38,24 @@ public static class SchemaGraphBuilder
         var referencedElementNames = new HashSet<XmlQualifiedName>();
         var complex = new Dictionary<SchemaTypeId, ComplexTypeNode>();
         var simple = new Dictionary<SchemaTypeId, SimpleTypeNode>();
-        var elements = new List<(XmlSchemaElement Element, SchemaTypeId? TypeId)>();
+        RegisterGlobalTypes(schemaSet, options, complex, simple, referencedElementNames);
+        var elements = CollectGlobalElements(schemaSet, options, complex, referencedElementNames);
+        foreach (var node in complex.Values.ToArray())
+            CollectReferencedElements(node.Particle, referencedElementNames);
 
+        return new SchemaGraph(
+            complex.Values.OrderBy(t => t.Id).ToArray(),
+            simple.Values.OrderBy(t => t.Id).ToArray(),
+            BuildElementDeclarations(elements, referencedElementNames, options));
+    }
+
+    private static void RegisterGlobalTypes(
+        XmlSchemaSet schemaSet,
+        SchemaGraphOptions options,
+        Dictionary<SchemaTypeId, ComplexTypeNode> complex,
+        Dictionary<SchemaTypeId, SimpleTypeNode> simple,
+        HashSet<XmlQualifiedName> referencedElementNames)
+    {
         foreach (XmlSchemaType type in schemaSet.GlobalTypes.Values)
         {
             if (options.ExcludedNamespaces.Contains(type.QualifiedName.Namespace))
@@ -55,7 +71,15 @@ public static class SchemaGraphBuilder
                     break;
             }
         }
+    }
 
+    private static List<(XmlSchemaElement Element, SchemaTypeId? TypeId)> CollectGlobalElements(
+        XmlSchemaSet schemaSet,
+        SchemaGraphOptions options,
+        Dictionary<SchemaTypeId, ComplexTypeNode> complex,
+        HashSet<XmlQualifiedName> referencedElementNames)
+    {
+        var elements = new List<(XmlSchemaElement Element, SchemaTypeId? TypeId)>();
         foreach (XmlSchemaElement el in schemaSet.GlobalElements.Values)
         {
             if (options.ExcludedNamespaces.Contains(el.QualifiedName.Namespace))
@@ -63,43 +87,50 @@ public static class SchemaGraphBuilder
 
             var typeId = ResolveElementTypeId(el);
             elements.Add((el, typeId));
-            if (el.ElementSchemaType is XmlSchemaComplexType anonCt
-                && string.IsNullOrEmpty(anonCt.QualifiedName.Name)
-                && typeId is { } tid
-                && !complex.ContainsKey(tid))
-            {
-                AddComplex(anonCt, complex, referencedElementNames, overrideId: tid);
-            }
+            TryAddAnonymousComplex(el, typeId, complex, referencedElementNames);
         }
 
-        // Second pass: collect particle element refs from all complex types
-        foreach (var node in complex.Values.ToArray())
-            CollectReferencedElements(node.Particle, referencedElementNames);
+        return elements;
+    }
 
-        var elementDecls = elements
-            .Select(e =>
-            {
-                var qn = e.Element.QualifiedName;
-                var isRoot = IsDocumentRoot(e.Element, referencedElementNames, options);
-                return new ElementDecl(
-                    qn.Name,
-                    qn.Namespace ?? string.Empty,
-                    e.TypeId,
-                    isRoot,
-                    e.Element.IsNillable);
-            })
+    private static void TryAddAnonymousComplex(
+        XmlSchemaElement el,
+        SchemaTypeId? typeId,
+        Dictionary<SchemaTypeId, ComplexTypeNode> complex,
+        HashSet<XmlQualifiedName> referencedElementNames)
+    {
+        if (el.ElementSchemaType is not XmlSchemaComplexType anonCt
+            || !string.IsNullOrEmpty(anonCt.QualifiedName.Name)
+            || typeId is not { } tid
+            || complex.ContainsKey(tid))
+            return;
+
+        AddComplex(anonCt, complex, referencedElementNames, overrideId: tid);
+    }
+
+    private static ElementDecl[] BuildElementDeclarations(
+        IEnumerable<(XmlSchemaElement Element, SchemaTypeId? TypeId)> elements,
+        HashSet<XmlQualifiedName> referencedElementNames,
+        SchemaGraphOptions options) =>
+        elements
+            .Select(e => ToElementDecl(e.Element, e.TypeId, referencedElementNames, options))
             .OrderBy(e => e.NamespaceName, StringComparer.Ordinal)
             .ThenBy(e => e.Name, StringComparer.Ordinal)
             .ToArray();
 
-        var complexOrdered = complex.Values
-            .OrderBy(t => t.Id)
-            .ToArray();
-        var simpleOrdered = simple.Values
-            .OrderBy(t => t.Id)
-            .ToArray();
-
-        return new SchemaGraph(complexOrdered, simpleOrdered, elementDecls);
+    private static ElementDecl ToElementDecl(
+        XmlSchemaElement element,
+        SchemaTypeId? typeId,
+        HashSet<XmlQualifiedName> referencedElementNames,
+        SchemaGraphOptions options)
+    {
+        var qn = element.QualifiedName;
+        return new ElementDecl(
+            qn.Name,
+            qn.Namespace ?? string.Empty,
+            typeId,
+            IsDocumentRoot(element, referencedElementNames, options),
+            element.IsNillable);
     }
 
     /// <summary>Loads schemas from a directory and builds a graph.</summary>
@@ -135,20 +166,24 @@ public static class SchemaGraphBuilder
         SchemaTypeId? overrideId = null)
     {
         var id = overrideId ?? ToTypeId(ct.QualifiedName, ct);
+        complex[id] = CreateComplexTypeNode(ct, id, referencedElementNames);
+    }
 
-        var particle = MapParticle(ct.ContentTypeParticle, referencedElementNames);
-        var attrs = MapAttributes(ct);
+    private static ComplexTypeNode CreateComplexTypeNode(
+        XmlSchemaComplexType ct,
+        SchemaTypeId id,
+        HashSet<XmlQualifiedName> referencedElementNames)
+    {
+        var binary = DetectBinaryFacet(ct);
+        var (hasSimple, simpleClr, xmlDataType) = DetectSimpleContent(ct, binary);
         var baseId = ct.BaseXmlSchemaType is { } bas && bas.QualifiedName.Name is { Length: > 0 }
             ? ToTypeId(bas.QualifiedName, bas)
             : (SchemaTypeId?)null;
-
-        var binary = DetectBinaryFacet(ct);
-        var (hasSimple, simpleClr, xmlDataType) = DetectSimpleContent(ct, binary);
-        complex[id] = new ComplexTypeNode(
+        return new ComplexTypeNode(
             id,
             SanitizeName(id.LocalName),
-            particle,
-            attrs,
+            MapParticle(ct.ContentTypeParticle, referencedElementNames),
+            MapAttributes(ct),
             baseId,
             ct.IsAbstract,
             binary,

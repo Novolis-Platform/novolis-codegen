@@ -31,6 +31,17 @@ public static class StepSkipEvaluator
         if (!InputsMatch(previous.Inputs, currentInputs))
             return false;
 
+        if (!AllExpectedOutputsExist(step, context))
+            return false;
+        if (!PreviousOutputsMatch(context, step.Id, previous))
+            return false;
+
+        reason = "outputs up to date";
+        return true;
+    }
+
+    private static bool AllExpectedOutputsExist(IPipelineStep step, PipelineContext context)
+    {
         foreach (var output in step.ExpectedOutputPaths(context))
         {
             var full = Path.IsPathRooted(output) ? output : Path.Combine(context.RepoRoot, output);
@@ -38,24 +49,27 @@ public static class StepSkipEvaluator
                 return false;
         }
 
-        if (previous.Outputs.Count > 0)
-        {
-            foreach (var expected in previous.Outputs)
-            {
-                var full = ResolveOutputPath(context, step.Id, expected.Path);
-                if (!File.Exists(full))
-                    return false;
+        return true;
+    }
 
-                if (!string.IsNullOrEmpty(expected.Sha256))
-                {
-                    var actual = StepFileFingerprint.Sha256Hex(full);
-                    if (!string.Equals(actual, expected.Sha256, StringComparison.OrdinalIgnoreCase))
-                        return false;
-                }
-            }
+    private static bool PreviousOutputsMatch(PipelineContext context, string stepId, StepResultDocument previous)
+    {
+        if (previous.Outputs.Count == 0)
+            return true;
+
+        foreach (var expected in previous.Outputs)
+        {
+            var full = ResolveOutputPath(context, stepId, expected.Path);
+            if (!File.Exists(full))
+                return false;
+            if (string.IsNullOrEmpty(expected.Sha256))
+                continue;
+
+            var actual = StepFileFingerprint.Sha256Hex(full);
+            if (!string.Equals(actual, expected.Sha256, StringComparison.OrdinalIgnoreCase))
+                return false;
         }
 
-        reason = "outputs up to date";
         return true;
     }
 

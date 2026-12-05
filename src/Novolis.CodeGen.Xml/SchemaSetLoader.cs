@@ -27,30 +27,36 @@ public static class SchemaSetLoader
     {
         ArgumentNullException.ThrowIfNull(schemaFiles);
         var schemaSet = new XmlSchemaSet();
-
         foreach (var path in schemaFiles.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-        {
-            using var reader = XmlReader.Create(path, new XmlReaderSettings
-            {
-                DtdProcessing = DtdProcessing.Parse,
-                XmlResolver = new XmlUrlResolver()
-            });
-            var schema = XmlSchema.Read(reader, OnValidationEvent)
-                         ?? throw new InvalidOperationException($"Failed to read schema '{path}'.");
-            schema.SourceUri = new Uri(Path.GetFullPath(path)).AbsoluteUri;
-            schemaSet.Add(schema);
-        }
+            schemaSet.Add(ReadSchemaFromFile(path));
 
+        ClearIncludeSchemaLocations(schemaSet);
+        schemaSet.XmlResolver = null;
+        schemaSet.ValidationEventHandler += OnValidationEvent;
+        schemaSet.Compile();
+        return schemaSet;
+    }
+
+    private static XmlSchema ReadSchemaFromFile(string path)
+    {
+        using var reader = XmlReader.Create(path, new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Parse,
+            XmlResolver = new XmlUrlResolver(),
+        });
+        var schema = XmlSchema.Read(reader, OnValidationEvent)
+                     ?? throw new InvalidOperationException($"Failed to read schema '{path}'.");
+        schema.SourceUri = new Uri(Path.GetFullPath(path)).AbsoluteUri;
+        return schema;
+    }
+
+    private static void ClearIncludeSchemaLocations(XmlSchemaSet schemaSet)
+    {
         foreach (XmlSchema schema in schemaSet.Schemas())
         {
             foreach (XmlSchemaExternal include in schema.Includes)
                 include.SchemaLocation = null;
         }
-
-        schemaSet.XmlResolver = null;
-        schemaSet.ValidationEventHandler += OnValidationEvent;
-        schemaSet.Compile();
-        return schemaSet;
     }
 
     /// <summary>Validation callback used while reading/compiling schemas.</summary>

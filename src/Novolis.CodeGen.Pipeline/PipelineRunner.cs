@@ -67,84 +67,125 @@ public sealed class PipelineRunner
     private async Task<int> RunSingleStepAsync(IPipelineStep step, bool force, CancellationToken cancellationToken)
     {
         var stepDir = _layout.StepDir(step.Id);
-        var previous = StepResultWriter.TryRead(stepDir);
-        var skipContext = new PipelineContext
-        {
-            Layout = _layout,
-            Log = TextWriter.Null,
-            Force = force,
-        };
-        if (StepSkipEvaluator.ShouldSkip(step, skipContext, previous, out var skipReason))
+        if (ShouldSkipStep(step, force, stepDir, out var skipReason))
         {
             Console.WriteLine($"{step.Id}: skipped ({skipReason})");
             return 0;
         }
 
         Directory.CreateDirectory(stepDir);
-
         var logPath = Path.Combine(stepDir, "step.log");
         await using var logStream = new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.Read);
         await using var logWriter = new StreamWriter(logStream, new System.Text.UTF8Encoding(false)) { AutoFlush = true };
-
         var started = DateTimeOffset.UtcNow;
-        await logWriter.WriteLineAsync($"# {step.Id} — {started:O}");
+        await WriteStepLogHeader(logWriter, step.Id, force, started);
+        var context = CreateStepContext(logWriter, force);
+        return await ExecuteStepAsync(step, stepDir, logPath, logWriter, context, started, cancellationToken);
+    }
+
+    private bool ShouldSkipStep(IPipelineStep step, bool force, string stepDir, out string? skipReason)
+    {
+        var previous = StepResultWriter.TryRead(stepDir);
+        var skipContext = new PipelineContext { Layout = _layout, Log = TextWriter.Null, Force = force };
+        return StepSkipEvaluator.ShouldSkip(step, skipContext, previous, out skipReason);
+    }
+
+    private PipelineContext CreateStepContext(TextWriter logWriter, bool force) =>
+        new() { Layout = _layout, Log = logWriter, Force = force };
+
+    private static async Task WriteStepLogHeader(TextWriter logWriter, string stepId, bool force, DateTimeOffset started)
+    {
+        await logWriter.WriteLineAsync($"# {stepId} — {started:O}");
         await logWriter.WriteLineAsync($"# force={force}");
         await logWriter.WriteLineAsync();
+    }
 
-        var context = new PipelineContext
-        {
-            Layout = _layout,
-            Log = logWriter,
-            Force = force,
-        };
-
+    private async Task<int> ExecuteStepAsync(
+        IPipelineStep step,
+        string stepDir,
+        string logPath,
+        TextWriter logWriter,
+        PipelineContext context,
+        DateTimeOffset started,
+        CancellationToken cancellationToken)
+    {
         var sw = Stopwatch.StartNew();
         try
         {
             var result = await step.ExecuteAsync(context, cancellationToken);
             sw.Stop();
-
-            var doc = new StepResultDocument
-            {
-                StepId = step.Id,
-                Status = result.Status,
-                StartedUtc = started,
-                DurationMs = sw.ElapsedMilliseconds,
-                Inputs = result.Inputs.Count > 0
-                    ? new Dictionary<string, string>(result.Inputs, StringComparer.Ordinal)
-                    : StepFileFingerprint.HashFiles(step.InputPaths(context), context.RepoRoot),
-                Outputs = result.Outputs.ToList(),
-                SkipReason = result.SkipReason,
-                Error = result.Error,
-            };
-            StepResultWriter.Write(stepDir, doc);
-
-            if (result.Status == StepStatus.Failed)
-            {
-                await logWriter.WriteLineAsync($"FAILED: {result.Error?.Message}");
-                Console.Error.WriteLine($"{step.Id}: failed — see {logPath}");
-                return 1;
-            }
-
-            Console.WriteLine($"{step.Id}: {result.Status.ToString().ToLowerInvariant()} ({sw.ElapsedMilliseconds}ms)");
-            return 0;
+            WriteStepResult(step, stepDir, context, started, sw.ElapsedMilliseconds, result);
+            return await ReportStepOutcomeAsync(step.Id, logPath, logWriter, result, sw.ElapsedMilliseconds);
         }
         catch (Exception ex)
         {
             sw.Stop();
-            var doc = new StepResultDocument
-            {
-                StepId = step.Id,
-                Status = StepStatus.Failed,
-                StartedUtc = started,
-                DurationMs = sw.ElapsedMilliseconds,
-                Inputs = StepFileFingerprint.HashFiles(step.InputPaths(context), context.RepoRoot),
-                Error = new StepErrorRecord { Message = ex.Message, Type = ex.GetType().FullName },
-            };
-            StepResultWriter.Write(stepDir, doc);
+            WriteStepException(step, stepDir, context, started, sw.ElapsedMilliseconds, ex);
             await logWriter.WriteLineAsync($"EXCEPTION: {ex}");
             Console.Error.WriteLine($"{step.Id}: exception — see {logPath}");
             return 1;
         }
+    }
+
+    private static void WriteStepResult(
+        IPipelineStep step,
+        string stepDir,
+        PipelineContext context,
+        DateTimeOffset started,
+        long durationMs,
+        StepExecutionResult result)
+    {
+        var doc = new StepResultDocument
+        {
+            StepId = step.Id,
+            Status = result.Status,
+            StartedUtc = started,
+            DurationMs = durationMs,
+            Inputs = result.Inputs.Count > 0
+                ? new Dictionary<string, string>(result.Inputs, StringComparer.Ordinal)
+                : StepFileFingerprint.HashFiles(step.InputPaths(context), context.RepoRoot),
+            Outputs = result.Outputs.ToList(),
+            SkipReason = result.SkipReason,
+            Error = result.Error,
+        };
+        StepResultWriter.Write(stepDir, doc);
+    }
+
+    private static void WriteStepException(
+        IPipelineStep step,
+        string stepDir,
+        PipelineContext context,
+        DateTimeOffset started,
+        long durationMs,
+        Exception ex)
+    {
+        var doc = new StepResultDocument
+        {
+            StepId = step.Id,
+            Status = StepStatus.Failed,
+            StartedUtc = started,
+            DurationMs = durationMs,
+            Inputs = StepFileFingerprint.HashFiles(step.InputPaths(context), context.RepoRoot),
+            Error = new StepErrorRecord { Message = ex.Message, Type = ex.GetType().FullName },
+        };
+        StepResultWriter.Write(stepDir, doc);
+    }
+
+    private static async Task<int> ReportStepOutcomeAsync(
+        string stepId,
+        string logPath,
+        TextWriter logWriter,
+        StepExecutionResult result,
+        long durationMs)
+    {
+        if (result.Status == StepStatus.Failed)
+        {
+            await logWriter.WriteLineAsync($"FAILED: {result.Error?.Message}");
+            Console.Error.WriteLine($"{stepId}: failed — see {logPath}");
+            return 1;
+        }
+
+        Console.WriteLine($"{stepId}: {result.Status.ToString().ToLowerInvariant()} ({durationMs}ms)");
+        return 0;
     }
 }

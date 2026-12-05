@@ -45,6 +45,19 @@ public sealed class WireXmlSerializerProfile : IEmitProfile
         ArgumentNullException.ThrowIfNull(graph);
         ArgumentNullException.ThrowIfNull(options);
 
+        var types = SelectEmitTypes(graph, options);
+        var rootByType = BuildRootElementLookup(graph);
+        var files = new List<EmittedFile>();
+        TryAddDocumentRootInterface(files, options);
+        AppendSimpleTypeFiles(files, types.Simple, options);
+        AppendComplexTypeFiles(files, graph, types.Complex, rootByType, options);
+        return new EmitResult(files);
+    }
+
+    private static (SimpleTypeNode[] Simple, ComplexTypeNode[] Complex) SelectEmitTypes(
+        SchemaGraph graph,
+        EmitOptions options)
+    {
         var include = options.IncludeTypeIds;
         var complex = include is null
             ? graph.ComplexTypes.Where(t => t.Id.NamespaceName != "http://www.w3.org/2001/XMLSchema").ToArray()
@@ -52,37 +65,49 @@ public sealed class WireXmlSerializerProfile : IEmitProfile
         var simple = include is null
             ? graph.SimpleTypes.Where(s => s.Id.NamespaceName != "http://www.w3.org/2001/XMLSchema").ToArray()
             : graph.SimpleTypes.Where(s => include.Contains(s.Id)).ToArray();
+        return (simple, complex);
+    }
 
-        var rootByType = graph.DocumentRoots
+    private static Dictionary<SchemaTypeId, ElementDecl> BuildRootElementLookup(SchemaGraph graph) =>
+        graph.DocumentRoots
             .Where(e => e.TypeId is not null)
             .GroupBy(e => e.TypeId!.Value)
             .ToDictionary(g => g.Key, g => g.First());
 
-        var files = new List<EmittedFile>();
+    private static void TryAddDocumentRootInterface(ICollection<EmittedFile> files, EmitOptions options)
+    {
+        if (options.DocumentRootInterfaceName is not { } ifaceName)
+            return;
+        files.Add(new EmittedFile($"{ifaceName}.g.cs", BuildEmptyInterface(options.RootNamespace, ifaceName, options)));
+    }
 
-        if (options.DocumentRootInterfaceName is { } ifaceName)
-        {
-            files.Add(new EmittedFile(
-                $"{ifaceName}.g.cs",
-                BuildEmptyInterface(options.RootNamespace, ifaceName, options)));
-        }
-
-        foreach (var type in simple)
+    private static void AppendSimpleTypeFiles(
+        ICollection<EmittedFile> files,
+        IEnumerable<SimpleTypeNode> simpleTypes,
+        EmitOptions options)
+    {
+        foreach (var type in simpleTypes)
         {
             var ns = options.NamespaceMapper.Map(options.RootNamespace, type.Id.NamespaceName);
-            var cu = BuildSimpleType(type, ns, options);
-            files.Add(new EmittedFile($"{SafePath(ns, type.CSharpName)}.g.cs", cu));
+            files.Add(new EmittedFile($"{SafePath(ns, type.CSharpName)}.g.cs", BuildSimpleType(type, ns, options)));
         }
+    }
 
-        foreach (var type in complex)
+    private static void AppendComplexTypeFiles(
+        ICollection<EmittedFile> files,
+        SchemaGraph graph,
+        IEnumerable<ComplexTypeNode> complexTypes,
+        IReadOnlyDictionary<SchemaTypeId, ElementDecl> rootByType,
+        EmitOptions options)
+    {
+        foreach (var type in complexTypes)
         {
             rootByType.TryGetValue(type.Id, out var rootEl);
             var ns = options.NamespaceMapper.Map(options.RootNamespace, type.Id.NamespaceName);
-            var cu = BuildComplexType(graph, type, options, ns, rootEl);
-            files.Add(new EmittedFile($"{SafePath(ns, type.CSharpName)}.g.cs", cu));
+            files.Add(new EmittedFile(
+                $"{SafePath(ns, type.CSharpName)}.g.cs",
+                BuildComplexType(graph, type, options, ns, rootEl)));
         }
-
-        return new EmitResult(files);
     }
 
     private static string SafePath(string ns, string typeName)
@@ -147,78 +172,105 @@ public sealed class WireXmlSerializerProfile : IEmitProfile
         ElementDecl? rootElement)
     {
         var className = type.CSharpName;
-        var ifaceName = "I" + className;
         var properties = DeduplicatePropertyNames(BuildProperties(graph, type, options, className).ToArray(), className);
+        var iface = BuildComplexTypeInterface(className, properties, type.Documentation);
+        var cls = BuildComplexTypeClass(className, type, options, rootElement, properties);
+        return BuildComplexTypeCompilationUnit(ns, options, iface, cls);
+    }
 
+    private static InterfaceDeclarationSyntax BuildComplexTypeInterface(
+        string className,
+        PropSpec[] properties,
+        string? documentation)
+    {
         var ifaceMembers = properties
-            .Select(p => WithSummaryDoc(
-                (MemberDeclarationSyntax)PropertyDeclaration(p.Type, p.Name)
-                    .AddModifiers(Token(SyntaxKind.PublicKeyword))
-                    .AddAccessorListAccessors(
-                        AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
-                            .WithSemicolonToken(Token(SyntaxKind.SemicolonToken)),
-                        AccessorDeclaration(SyntaxKind.SetAccessorDeclaration)
-                            .WithSemicolonToken(Token(SyntaxKind.SemicolonToken))),
-                p.Documentation))
+            .Select(p => WithSummaryDoc(CreateInterfaceProperty(p), p.Documentation))
+            .Cast<MemberDeclarationSyntax>()
             .ToArray();
-
-        var iface = WithSummaryDoc(
-            InterfaceDeclaration(ifaceName)
+        return WithSummaryDoc(
+            InterfaceDeclaration("I" + className)
                 .AddModifiers(Token(SyntaxKind.PublicKeyword))
                 .WithMembers(List(ifaceMembers)),
-            type.Documentation);
+            documentation);
+    }
 
+    private static PropertyDeclarationSyntax CreateInterfaceProperty(PropSpec spec) =>
+        PropertyDeclaration(spec.Type, spec.Name)
+            .AddModifiers(Token(SyntaxKind.PublicKeyword))
+            .AddAccessorListAccessors(
+                AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
+                    .WithSemicolonToken(Token(SyntaxKind.SemicolonToken)),
+                AccessorDeclaration(SyntaxKind.SetAccessorDeclaration)
+                    .WithSemicolonToken(Token(SyntaxKind.SemicolonToken)));
+
+    private static ClassDeclarationSyntax BuildComplexTypeClass(
+        string className,
+        ComplexTypeNode type,
+        EmitOptions options,
+        ElementDecl? rootElement,
+        PropSpec[] properties)
+    {
+        var ifaceName = "I" + className;
         var classBases = new List<BaseTypeSyntax> { SimpleBaseType(IdentifierName(ifaceName)) };
         if (rootElement is not null && options.DocumentRootInterfaceName is { } docIface)
             classBases.Add(SimpleBaseType(ParseTypeName("global::" + options.RootNamespace + "." + docIface)));
 
-        var classAttrs = new List<AttributeListSyntax>
-        {
-            XmlTypeAttributeList(type.Id.LocalName, type.Id.NamespaceName)
-        };
-
+        var classAttrs = new List<AttributeListSyntax> { XmlTypeAttributeList(type.Id.LocalName, type.Id.NamespaceName) };
         if (rootElement is not null)
             classAttrs.Add(XmlRootAttributeList(rootElement.Name, rootElement.NamespaceName));
 
-        var classMembers = new List<MemberDeclarationSyntax>();
-        foreach (var p in properties)
-        {
-            var prop = PropertyDeclaration(p.Type, p.Name)
-                .AddModifiers(Token(SyntaxKind.PublicKeyword))
-                .AddAccessorListAccessors(
-                    AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
-                        .WithSemicolonToken(Token(SyntaxKind.SemicolonToken)),
-                    AccessorDeclaration(SyntaxKind.SetAccessorDeclaration)
-                        .WithSemicolonToken(Token(SyntaxKind.SemicolonToken)));
-
-            if (p.XmlAttributes.Count > 0)
-                prop = prop.WithAttributeLists(List(p.XmlAttributes));
-
-            prop = WithPropertyInitializer(prop, p);
-            classMembers.Add(WithSummaryDoc(prop, p.Documentation));
-
-            if (p.EmitSpecifiedCompanion)
-            {
-                var specified = PropertyDeclaration(ParseTypeName("bool"), p.Name + "Specified")
-                    .AddModifiers(Token(SyntaxKind.PublicKeyword))
-                    .AddAttributeLists(AttributeList(SingletonSeparatedList(Attribute(IdentifierName("XmlIgnore")))))
-                    .AddAccessorListAccessors(
-                        AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
-                            .WithSemicolonToken(Token(SyntaxKind.SemicolonToken)),
-                        AccessorDeclaration(SyntaxKind.SetAccessorDeclaration)
-                            .WithSemicolonToken(Token(SyntaxKind.SemicolonToken)));
-                classMembers.Add(specified);
-            }
-        }
-
-        var cls = WithSummaryDoc(
+        return WithSummaryDoc(
             ClassDeclaration(className)
                 .AddModifiers(Token(SyntaxKind.PublicKeyword), Token(SyntaxKind.PartialKeyword))
                 .WithAttributeLists(List(classAttrs))
                 .WithBaseList(BaseList(SeparatedList(classBases)))
-                .WithMembers(List(classMembers)),
+                .WithMembers(List(BuildComplexClassMembers(properties))),
             type.Documentation);
+    }
 
+    private static MemberDeclarationSyntax[] BuildComplexClassMembers(PropSpec[] properties)
+    {
+        var classMembers = new List<MemberDeclarationSyntax>();
+        foreach (var property in properties)
+        {
+            classMembers.Add(BuildComplexClassProperty(property));
+            if (property.EmitSpecifiedCompanion)
+                classMembers.Add(BuildSpecifiedCompanionProperty(property.Name));
+        }
+
+        return classMembers.ToArray();
+    }
+
+    private static MemberDeclarationSyntax BuildComplexClassProperty(PropSpec property)
+    {
+        var prop = PropertyDeclaration(property.Type, property.Name)
+            .AddModifiers(Token(SyntaxKind.PublicKeyword))
+            .AddAccessorListAccessors(
+                AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
+                    .WithSemicolonToken(Token(SyntaxKind.SemicolonToken)),
+                AccessorDeclaration(SyntaxKind.SetAccessorDeclaration)
+                    .WithSemicolonToken(Token(SyntaxKind.SemicolonToken)));
+        if (property.XmlAttributes.Count > 0)
+            prop = prop.WithAttributeLists(List(property.XmlAttributes));
+        return WithSummaryDoc(WithPropertyInitializer(prop, property), property.Documentation);
+    }
+
+    private static PropertyDeclarationSyntax BuildSpecifiedCompanionProperty(string propertyName) =>
+        PropertyDeclaration(ParseTypeName("bool"), propertyName + "Specified")
+            .AddModifiers(Token(SyntaxKind.PublicKeyword))
+            .AddAttributeLists(AttributeList(SingletonSeparatedList(Attribute(IdentifierName("XmlIgnore")))))
+            .AddAccessorListAccessors(
+                AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
+                    .WithSemicolonToken(Token(SyntaxKind.SemicolonToken)),
+                AccessorDeclaration(SyntaxKind.SetAccessorDeclaration)
+                    .WithSemicolonToken(Token(SyntaxKind.SemicolonToken)));
+
+    private static CompilationUnitSyntax BuildComplexTypeCompilationUnit(
+        string ns,
+        EmitOptions options,
+        InterfaceDeclarationSyntax iface,
+        ClassDeclarationSyntax cls)
+    {
         var cu = CompilationUnit()
             .AddUsings(
                 UsingDirective(ParseName("System")),
@@ -347,6 +399,23 @@ public sealed class WireXmlSerializerProfile : IEmitProfile
         EmitOptions options,
         string enclosingTypeName)
     {
+        foreach (var prop in BuildAttributeProperties(graph, type, options, enclosingTypeName))
+            yield return prop;
+        if (TryBuildSimpleContentProperty(type, enclosingTypeName) is { } simpleContent)
+            yield return simpleContent;
+        if (type.Particle is { } particle)
+        {
+            foreach (var prop in FlattenElements(graph, particle, options, enclosingTypeName, ancestorOptional: false, inChoice: false))
+                yield return prop;
+        }
+    }
+
+    private static IEnumerable<PropSpec> BuildAttributeProperties(
+        SchemaGraph graph,
+        ComplexTypeNode type,
+        EmitOptions options,
+        string enclosingTypeName)
+    {
         foreach (var attr in type.Attributes)
         {
             var clr = ResolveClrType(graph, attr.TypeId, options);
@@ -367,39 +436,34 @@ public sealed class WireXmlSerializerProfile : IEmitProfile
                 ClrElementType: clr,
                 EmitSpecifiedCompanion: specified);
         }
+    }
 
-        if (type.HasSimpleContent || type.BinaryFacet != BinaryFacet.None)
+    private static PropSpec? TryBuildSimpleContentProperty(ComplexTypeNode type, string enclosingTypeName)
+    {
+        if (!type.HasSimpleContent && type.BinaryFacet == BinaryFacet.None)
+            return null;
+        var clr = type.SimpleContentClrType ?? (type.BinaryFacet != BinaryFacet.None ? "byte[]" : "string");
+        var xmlText = Attribute(IdentifierName("XmlText"));
+        if (!string.IsNullOrEmpty(type.SimpleContentXmlDataType))
         {
-            var clr = type.SimpleContentClrType
-                      ?? (type.BinaryFacet != BinaryFacet.None ? "byte[]" : "string");
-            var xmlText = Attribute(IdentifierName("XmlText"));
-            if (!string.IsNullOrEmpty(type.SimpleContentXmlDataType))
-            {
-                xmlText = xmlText.WithArgumentList(AttributeArgumentList(SingletonSeparatedList(
-                    AttributeArgument(
-                        AssignmentExpression(
-                            SyntaxKind.SimpleAssignmentExpression,
-                            IdentifierName("DataType"),
-                            LiteralExpression(
-                                SyntaxKind.StringLiteralExpression,
-                                Literal(type.SimpleContentXmlDataType!)))))));
-            }
-
-            yield return new PropSpec(
-                SanitizeProp("Value", enclosingTypeName),
-                ParseTypeName(clr),
-                [AttributeList(SingletonSeparatedList(xmlText))],
-                Documentation: null,
-                IsOptional: false,
-                IsCollection: false,
-                ClrElementType: clr);
+            xmlText = xmlText.WithArgumentList(AttributeArgumentList(SingletonSeparatedList(
+                AttributeArgument(
+                    AssignmentExpression(
+                        SyntaxKind.SimpleAssignmentExpression,
+                        IdentifierName("DataType"),
+                        LiteralExpression(
+                            SyntaxKind.StringLiteralExpression,
+                            Literal(type.SimpleContentXmlDataType!)))))));
         }
 
-        if (type.Particle is { } particle)
-        {
-            foreach (var prop in FlattenElements(graph, particle, options, enclosingTypeName, ancestorOptional: false, inChoice: false))
-                yield return prop;
-        }
+        return new PropSpec(
+            SanitizeProp("Value", enclosingTypeName),
+            ParseTypeName(clr),
+            [AttributeList(SingletonSeparatedList(xmlText))],
+            Documentation: null,
+            IsOptional: false,
+            IsCollection: false,
+            ClrElementType: clr);
     }
 
     private static IEnumerable<PropSpec> FlattenElements(

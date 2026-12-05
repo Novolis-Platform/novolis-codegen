@@ -47,83 +47,114 @@ public sealed class StripEmbeddedBaseProfile : IEmitProfile
         ArgumentNullException.ThrowIfNull(graph);
         ArgumentNullException.ThrowIfNull(options);
 
+        var context = CreateEmitContext(graph, options);
+        var files = new List<EmittedFile>
+        {
+            new("BinaryObjectRef.g.cs", BuildBinaryObjectRef(options.RootNamespace, options)),
+        };
+        var propsByType = BuildPropsByType(graph, context, options);
+        var spineProps = TryAddSpineInterfaceFile(files, context, propsByType, options);
+        AppendComplexTypeFiles(files, context, propsByType, spineProps, options);
+        return new EmitResult(files);
+    }
+
+    private static EmitContext CreateEmitContext(SchemaGraph graph, EmitOptions options)
+    {
         var include = options.IncludeTypeIds;
         var complex = include is null
             ? graph.ComplexTypes
             : graph.ComplexTypes.Where(t => include.Contains(t.Id)).ToArray();
-
         var rootTypeIds = graph.DocumentRoots
             .Where(e => e.TypeId is not null)
             .Select(e => e.TypeId!.Value)
             .ToHashSet();
-
         var rootLocalByType = graph.DocumentRoots
             .Where(e => e.TypeId is not null)
             .GroupBy(e => e.TypeId!.Value)
             .ToDictionary(g => g.Key, g => g.First().Name);
+        var emitTypes = complex.Where(t => !ShouldSkipTypeEmit(t)).ToArray();
+        return new EmitContext(emitTypes, rootTypeIds, rootLocalByType);
+    }
 
-        var emitTypes = complex
-            .Where(t => !ShouldSkipTypeEmit(t))
-            .ToArray();
-
-        var files = new List<EmittedFile>
-        {
-            new("BinaryObjectRef.g.cs", BuildBinaryObjectRef(options.RootNamespace, options))
-        };
-
+    private static Dictionary<SchemaTypeId, PropSpec[]> BuildPropsByType(
+        SchemaGraph graph,
+        EmitContext context,
+        EmitOptions options)
+    {
         var propsByType = new Dictionary<SchemaTypeId, PropSpec[]>();
-        foreach (var type in emitTypes)
+        foreach (var type in context.EmitTypes)
         {
-            var isRoot = rootTypeIds.Contains(type.Id);
-            var props = BuildProperties(graph, type, options, isRoot, rootLocalByType).ToArray();
-            props = Deduplicate(props, BaseTypeName(type, isRoot, rootLocalByType));
+            var isRoot = context.RootTypeIds.Contains(type.Id);
+            var props = BuildProperties(graph, type, options, isRoot, context.RootLocalByType).ToArray();
+            props = Deduplicate(props, BaseTypeName(type, isRoot, context.RootLocalByType));
             propsByType[type.Id] = props;
         }
 
-        string? spineName = options.SpineInterfaceName;
-        var spineRoots = options.SpineDocumentRootNames;
-        PropSpec[]? spineProps = null;
-        if (!string.IsNullOrEmpty(spineName) && spineRoots is { Count: > 0 })
-        {
-            var spineDocTypes = emitTypes
-                .Where(t => rootTypeIds.Contains(t.Id)
-                            && rootLocalByType.TryGetValue(t.Id, out var ln)
-                            && spineRoots.Contains(ln))
-                .ToArray();
-            if (spineDocTypes.Length >= 2)
-            {
-                spineProps = ComputeIntersection(spineDocTypes.Select(t => propsByType[t.Id]).ToArray());
-                files.Add(new EmittedFile($"{spineName}.g.cs",
-                    BuildSpineInterface(options.RootNamespace, spineName!, spineProps, options)));
-            }
-        }
+        return propsByType;
+    }
 
-        foreach (var type in emitTypes)
+    private static PropSpec[]? TryAddSpineInterfaceFile(
+        ICollection<EmittedFile> files,
+        EmitContext context,
+        IReadOnlyDictionary<SchemaTypeId, PropSpec[]> propsByType,
+        EmitOptions options)
+    {
+        var spineName = options.SpineInterfaceName;
+        var spineRoots = options.SpineDocumentRootNames;
+        if (string.IsNullOrEmpty(spineName) || spineRoots is not { Count: > 0 })
+            return null;
+
+        var spineDocTypes = context.EmitTypes
+            .Where(t => context.RootTypeIds.Contains(t.Id)
+                        && context.RootLocalByType.TryGetValue(t.Id, out var ln)
+                        && spineRoots.Contains(ln))
+            .ToArray();
+        if (spineDocTypes.Length < 2)
+            return null;
+
+        var spineProps = ComputeIntersection(spineDocTypes.Select(t => propsByType[t.Id]).ToArray());
+        files.Add(new EmittedFile(
+            $"{spineName}.g.cs",
+            BuildSpineInterface(options.RootNamespace, spineName!, spineProps, options)));
+        return spineProps;
+    }
+
+    private static void AppendComplexTypeFiles(
+        ICollection<EmittedFile> files,
+        EmitContext context,
+        IReadOnlyDictionary<SchemaTypeId, PropSpec[]> propsByType,
+        PropSpec[]? spineProps,
+        EmitOptions options)
+    {
+        var spineName = options.SpineInterfaceName;
+        var spineRoots = options.SpineDocumentRootNames;
+        foreach (var type in context.EmitTypes)
         {
-            var isRoot = rootTypeIds.Contains(type.Id);
-            var typeName = BaseTypeName(type, isRoot, rootLocalByType);
-            var ifaceName = "I" + typeName;
-            var props = propsByType[type.Id];
+            var isRoot = context.RootTypeIds.Contains(type.Id);
+            var typeName = BaseTypeName(type, isRoot, context.RootLocalByType);
             var extendSpine = spineProps is not null
                               && isRoot
-                              && rootLocalByType.TryGetValue(type.Id, out var docName)
+                              && context.RootLocalByType.TryGetValue(type.Id, out var docName)
                               && spineRoots is not null
                               && spineRoots.Contains(docName)
                               && !string.IsNullOrEmpty(spineName);
-
-            var cu = BuildTypeUnit(
-                options.RootNamespace,
-                typeName,
-                ifaceName,
-                props,
-                extendSpine ? spineName : null,
-                extendSpine ? spineProps : null,
-                options);
-            files.Add(new EmittedFile($"{typeName}.g.cs", cu));
+            files.Add(new EmittedFile(
+                $"{typeName}.g.cs",
+                BuildTypeUnit(
+                    options.RootNamespace,
+                    typeName,
+                    "I" + typeName,
+                    propsByType[type.Id],
+                    extendSpine ? spineName : null,
+                    extendSpine ? spineProps : null,
+                    options)));
         }
-
-        return new EmitResult(files);
     }
+
+    private sealed record EmitContext(
+        ComplexTypeNode[] EmitTypes,
+        HashSet<SchemaTypeId> RootTypeIds,
+        Dictionary<SchemaTypeId, string> RootLocalByType);
 
     private static bool ShouldSkipTypeEmit(ComplexTypeNode type)
     {

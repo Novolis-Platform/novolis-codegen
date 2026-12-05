@@ -29,15 +29,26 @@ public sealed class LibraryImportEmitter : IBindingEmitter
             : target.StructSummary;
 
         var sb = CreateHeader(request);
+        WriteLibraryImportUsings(sb, fragment);
+        sb.AppendLine($"namespace {target.Namespace};");
+        sb.AppendLine();
+        WriteInteropStructs(sb, fragment, structSummary);
+        WriteImportClass(sb, target, fragment, classSummary, libraryConstant);
+        return sb.ToString();
+    }
+
+    private static void WriteLibraryImportUsings(StringBuilder sb, InteropExportsFragment fragment)
+    {
         sb.AppendLine("using System.Runtime.InteropServices;");
         if (fragment.Policy.UseDisableRuntimeMarshalling)
             sb.AppendLine("using System.Runtime.InteropServices.Marshalling;");
         foreach (var usingDirective in fragment.Usings ?? [])
             sb.AppendLine($"using {usingDirective};");
         sb.AppendLine();
-        sb.AppendLine($"namespace {target.Namespace};");
-        sb.AppendLine();
+    }
 
+    private static void WriteInteropStructs(StringBuilder sb, InteropExportsFragment fragment, string structSummary)
+    {
         foreach (var structSpec in fragment.Structs.OrderBy(s => s.Name, StringComparer.Ordinal))
         {
             sb.AppendLine($"/// <summary>{EscapeXml(structSummary)}</summary>");
@@ -49,7 +60,15 @@ public sealed class LibraryImportEmitter : IBindingEmitter
             sb.AppendLine("}");
             sb.AppendLine();
         }
+    }
 
+    private static void WriteImportClass(
+        StringBuilder sb,
+        EmitTarget target,
+        InteropExportsFragment fragment,
+        string classSummary,
+        string libraryConstant)
+    {
         sb.AppendLine($"/// <summary>{classSummary}</summary>");
         sb.AppendLine($"internal static partial class {target.ClassName}");
         sb.AppendLine("{");
@@ -60,7 +79,6 @@ public sealed class LibraryImportEmitter : IBindingEmitter
             sb.AppendLine();
         }
         sb.AppendLine("}");
-        return sb.ToString();
     }
 
     private static StringBuilder CreateHeader(EmitRequest request)
